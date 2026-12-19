@@ -1,0 +1,73 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "UNIMOD",
+  "mainBinaryName": "unimod",
+  "version": "0.1.0",
+  "identifier": "com.unimod.app",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "UNIMOD",
+        "width": 1280,
+        "height": 800,
+        "minWidth": 1024,
+        "minHeight": 680,
+        "resizable": true,
+        "center": true,
+        "visible": true,
+        "focus": true
+      },
+      {
+        "label": "overlay",
+        "title": "UNIMOD Overlay",
+        "url": "overlay.html",
+        "width": 340,
+        "height": 560,
+        "minWidth": 340,
+        "maxWidth": 340,
+        "minHeight": 200,
+        "maxHeight": 900,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false,
+        "focus": false,
+        "shadow": false
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "category": "Utility",
+    "shortDescription": "Universal single-player game trainer manager",
+    "longDescription": "UNIMOD catalogues game trainers from FLiNG Trainer and Game Cheats Manager, matches them against the executable you actually have, and drives standalone trainers, native memory tables and Cheat Engine companions from one library.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico"
+    ],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "languages": ["English"]
+      }
+    }
+  }
+}

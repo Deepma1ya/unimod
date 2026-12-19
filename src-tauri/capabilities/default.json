@@ -1,0 +1,9 @@
+{
+  "identifier": "default",
+  "description": "UNIMOD default permissions for the main window and the in-game overlay.",
+  "windows": ["main", "overlay"],
+  "permissions": [
+    "core:default",
+    "dialog:default"
+  ]
+}

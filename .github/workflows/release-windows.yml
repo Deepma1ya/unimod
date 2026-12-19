@@ -1,0 +1,56 @@
+name: release-windows
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Install Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build core tests
+        run: cargo test -p unimod-core --manifest-path src-tauri/Cargo.toml
+
+      - name: Build UNIMOD (Tauri + NSIS)
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+          releaseName: "UNIMOD ${{ github.ref_name }}"
+          releaseBody: "Universal single-player game trainer manager for Windows."
+          releaseDraft: true
+          prerelease: false
+          args: --target x86_64-pc-windows-msvc
+
+      - name: Assemble Publish bundle
+        shell: pwsh
+        run: ./scripts/publish.ps1 -SkipBuild
+
+      - name: Upload Publish bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: UNIMOD-Publish
+          path: Publish/
+          if-no-files-found: error
