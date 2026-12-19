@@ -19,6 +19,7 @@ export function CommandPalette() {
   const setRoute = useAppStore((s) => s.setRoute);
   const library = useAppStore((s) => s.library);
   const catalog = useAppStore((s) => s.catalog);
+  const sync = useAppStore((s) => s.sync);
 
   const [query, setQuery] = useState("");
   const [index, setIndex] = useState(0);
@@ -36,6 +37,10 @@ export function CommandPalette() {
   }, [open]);
 
   // Debounced remote search so the palette can jump to unbound catalog games.
+  // Re-run the remote search whenever a background sync makes progress or
+  // completes, so results typed during the first-run sync appear on their own.
+  const syncSignature = sync.map((s) => `${s.state}:${s.cards}:${s.page}`).join("|");
+
   useEffect(() => {
     if (!open) return;
     const q = query.trim();
@@ -50,7 +55,7 @@ export function CommandPalette() {
         .catch(() => setRemote([]));
     }, 120);
     return () => window.clearTimeout(t);
-  }, [query, open]);
+  }, [query, open, syncSignature]);
 
   const items = useMemo<PaletteItem[]>(() => {
     const q = query.trim().toLowerCase();
@@ -73,6 +78,18 @@ export function CommandPalette() {
       hint: "View",
       run: () => setRoute({ name: "settings" }),
     });
+    if ((catalog?.total_games ?? 0) === 0) {
+      const running = sync.some((s) => s.state === "running");
+      out.push({
+        key: "action-sync",
+        title: running ? "Syncing FLiNG + GCM catalogs…" : "Catalog empty — sync FLiNG + GCM now",
+        hint: "Sync",
+        run: () => {
+          void api.syncProviders(null).catch(() => undefined);
+          setOpen(false);
+        },
+      });
+    }
     const seen = new Set<string>();
     for (const e of library) {
       if (seen.has(`g${e.game.id}`)) continue;
@@ -99,7 +116,7 @@ export function CommandPalette() {
       if (out.length >= 24) break;
     }
     return out;
-  }, [query, library, catalog, remote, setRoute]);
+  }, [query, library, catalog, remote, sync, setRoute, setOpen]);
 
   useEffect(() => {
     setIndex(0);

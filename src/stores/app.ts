@@ -26,6 +26,9 @@ interface AppStore {
   catalog: CatalogPage | null;
   sync: SyncProgress[];
   detail: GameDetailView | null;
+  /// Route game id the current `detail` was fetched for (may differ from
+  /// `detail.game.id` after a local→catalog merge during hydration).
+  detailFor: number | null;
   overlay: OverlayPayload | null;
   attachEvents: Record<number, AttachStateEvent>;
   route: Route;
@@ -61,6 +64,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   catalog: null,
   sync: [],
   detail: null,
+  detailFor: null,
   overlay: null,
   attachEvents: {},
   route: { name: "library" },
@@ -108,7 +112,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       const detail = await api.getGameDetail(gameId);
       const route = get().route;
       if (route.name === "game" && route.id === gameId) {
-        set({ detail });
+        set({ detail, detailFor: gameId });
       }
     } catch (e) {
       get().showToast(errText(e));

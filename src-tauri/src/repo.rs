@@ -107,12 +107,16 @@ impl CatalogMeta {
     /// True when this game's detail page lives on FLiNG and has not been
     /// parsed yet.
     pub fn needs_fling_detail(&self) -> bool {
-        let is_fling = self
-            .source_url
-            .as_deref()
-            .map(|u| u.to_ascii_lowercase().contains("flingtrainer.com"))
-            .unwrap_or(false);
-        is_fling && !self.hydrated
+        if self.hydrated {
+            return false;
+        }
+        match &self.source_url {
+            Some(u) => u.to_ascii_lowercase().contains("flingtrainer.com"),
+            // No source URL yet (local duplicate, GCM-only row): the caller
+            // tries the slug-derived FLiNG URL once and records the attempt,
+            // so a 404 costs one request per day, not one per open.
+            None => true,
+        }
     }
 }
 
@@ -251,12 +255,27 @@ pub fn find_game_by_slug(db: &Database, slug: &str) -> Option<GameId> {
 }
 
 /// Normalised title comparison key: lowercase ASCII alphanumerics separated
-/// by single spaces.
+/// by single spaces, with a boundary inserted between letters and digits so
+/// executable stems like `witcher3` compare equal to `witcher 3`.
 pub fn normalize_title(input: &str) -> String {
-    let cleaned: String = input
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { ' ' })
-        .collect();
+    let mut cleaned = String::new();
+    let mut prev_digit: Option<bool> = None;
+    for ch in input.chars() {
+        if ch.is_ascii_alphanumeric() {
+            let lower = ch.to_ascii_lowercase();
+            let is_digit = lower.is_ascii_digit();
+            if let Some(prev) = prev_digit {
+                if prev != is_digit {
+                    cleaned.push(' ');
+                }
+            }
+            cleaned.push(lower);
+            prev_digit = Some(is_digit);
+        } else {
+            prev_digit = None;
+            cleaned.push(' ');
+        }
+    }
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -267,15 +286,79 @@ fn title_key(input: &str) -> String {
     trimmed.trim().to_string()
 }
 
-pub fn find_game_by_title(db: &Database, title: &str) -> Option<Game> {
-    let want = title_key(title);
-    if want.is_empty() {
+/// Title tokens with articles removed — the comparison vocabulary for fuzzy
+/// matching ("The Witcher 3" → [witcher, 3], "Control Ultimate Edition" keeps
+/// all three so a bare "Control" is a token subset of it).
+fn title_tokens(input: &str) -> Vec<String> {
+    title_key(input)
+        .split_whitespace()
+        .filter(|t| !matches!(*t, "the" | "a" | "an"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// 0–100 match score between a wanted title and a candidate title.
+/// Exact normalised equality wins; token containment next ("witcher 3" ⊆
+/// "the witcher 3 wild hunt remastered", "control" ⊆ "control ultimate
+/// edition"); high token overlap last. Whole tokens only — "war" never
+/// matches "warhammer".
+pub fn title_match_score(want: &str, candidate: &str) -> u32 {
+    if title_key(want) == title_key(candidate) {
+        return 100;
+    }
+    let want_tokens = title_tokens(want);
+    let cand_tokens = title_tokens(candidate);
+    let a: std::collections::HashSet<&str> = want_tokens.iter().map(String::as_str).collect();
+    let b: std::collections::HashSet<&str> = cand_tokens.iter().map(String::as_str).collect();
+    if a.is_empty() || b.is_empty() {
+        return 0;
+    }
+    let inter = a.intersection(&b).count() as u32;
+    if inter == 0 {
+        return 0;
+    }
+    if a.is_subset(&b) || b.is_subset(&a) {
+        return 80 + inter * 2;
+    }
+    let union = (a.len() + b.len()) as u32 - inter;
+    let jaccard = inter as f64 / union.max(1) as f64;
+    if jaccard >= 0.5 {
+        40 + (jaccard * 40.0) as u32
+    } else {
+        0
+    }
+}
+
+fn best_title_match(
+    db: &Database,
+    title: &str,
+    accept: &dyn Fn(&Game) -> bool,
+) -> Option<Game> {
+    if title.trim().is_empty() {
         return None;
     }
     let games = db.all_games().ok()?;
-    games
-        .into_iter()
-        .find(|g| title_key(&g.title) == want)
+    let mut best: Option<(u32, Game)> = None;
+    for g in games {
+        if !accept(&g) {
+            continue;
+        }
+        let score = title_match_score(title, &g.title);
+        if score >= 80 && best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
+            best = Some((score, g));
+        }
+    }
+    best.map(|(_, g)| g)
+}
+
+pub fn find_game_by_title(db: &Database, title: &str) -> Option<Game> {
+    best_title_match(db, title, &|_| true)
+}
+
+/// Best catalog (non-local) match for a title — the merge target when a
+/// locally-created game row turns out to duplicate a synced catalog entry.
+pub fn find_catalog_game_by_title(db: &Database, title: &str, exclude_id: GameId) -> Option<Game> {
+    best_title_match(db, title, &|g| g.id != exclude_id && g.source_id != "local")
 }
 
 /// Find an existing catalog game for a slug, tolerating the FLiNG `-trainer`
@@ -325,8 +408,11 @@ pub fn build_by_id(db: &Database, build_id: BuildId) -> Option<TrainerBuild> {
         .flatten()
 }
 
-/// Find a catalog game by normalised title or create a local row for it.
+/// Find a catalog game by slug or fuzzy title, or create a local row for it.
 pub fn ensure_local_game(db: &Database, title: &str, hint: &str) -> Result<GameId, String> {
+    if let Some(id) = find_catalog_game_for_slug(db, &unimod_core::slugify(title)) {
+        return Ok(id);
+    }
     if let Some(existing) = find_game_by_title(db, title) {
         return Ok(existing.id);
     }
@@ -340,6 +426,160 @@ pub fn ensure_local_game(db: &Database, title: &str, hint: &str) -> Result<GameI
         updated: None,
     };
     db.upsert_game("local", &card).map_err(|e| e.to_string())
+}
+
+/// Merge one build-less local game into its catalog twin: move the binding,
+/// drop the local row. Returns the catalog game id when a merge happened.
+/// Local games with their own imported builds are never merged — destroying
+/// user-imported trainers to fix a duplicate row would be worse than the row.
+pub fn merge_one_local_game(db: &Database, local_id: GameId) -> Option<GameId> {
+    let local = db.get_game(local_id).ok().flatten()?;
+    if local.source_id != "local" {
+        return None;
+    }
+    let binding = db.binding_for(local_id).ok().flatten()?;
+    let own_builds = db.builds_for_game(local_id).map(|b| b.len()).unwrap_or(usize::MAX);
+    if own_builds > 0 {
+        return None;
+    }
+    let target = find_catalog_game_by_title(db, &local.title, local_id)?;
+    let mut moved = binding.clone();
+    moved.game_id = target.id;
+    moved.selected_build_id = None;
+    db.save_binding(&moved).ok()?;
+    let _ = db.conn().execute("DELETE FROM trainer_builds WHERE game_id = ?1", params![local_id]);
+    let _ = db.conn().execute("DELETE FROM presets WHERE game_id = ?1", params![local_id]);
+    let _ = db.conn().execute("DELETE FROM catalog_meta WHERE game_id = ?1", params![local_id]);
+    let _ = db.conn().execute("DELETE FROM games WHERE id = ?1", params![local_id]);
+    // A stale attempt marker must not follow the catalog row.
+    let _ = db.conn().execute(
+        "DELETE FROM settings WHERE key IN (?1, ?2)",
+        params![
+            format!("hydrate_attempt:{local_id}"),
+            format!("last_played:{local_id}")
+        ],
+    );
+    Some(target.id)
+}
+
+/// Merge every build-less local duplicate into its catalog twin. Runs after
+/// each completed sync so scan-bound games converge on the synced catalog.
+pub fn merge_duplicate_games(db: &Database) -> usize {
+    let Ok(games) = db.all_games() else { return 0 };
+    let mut merged = 0;
+    for g in games.iter().filter(|g| g.source_id == "local") {
+        if merge_one_local_game(db, g.id).is_some() {
+            merged += 1;
+        }
+    }
+    merged
+}
+
+const HYDRATE_ATTEMPT_KEY: &str = "hydrate_attempt:";
+const HYDRATE_ATTEMPT_TTL_SECS: i64 = 24 * 60 * 60;
+
+fn hydrate_attempt_recent(inner: &Inner, game_id: GameId) -> bool {
+    inner
+        .setting(&format!("{HYDRATE_ATTEMPT_KEY}{game_id}"))
+        .and_then(|v| v.parse::<i64>().ok())
+        .map(|ts| now_unix() - ts < HYDRATE_ATTEMPT_TTL_SECS)
+        .unwrap_or(false)
+}
+
+fn mark_hydrate_attempt(state: &AppState, game_id: GameId) {
+    let g = state.lock();
+    let _ = persist_setting(
+        &g.db,
+        &format!("{HYDRATE_ATTEMPT_KEY}{game_id}"),
+        &now_unix().to_string(),
+    );
+}
+
+/// Clear the attempt marker so the next ensure retries the network fetch
+/// (the manual "Fetch full option list" retry path).
+pub fn clear_hydrate_attempt(state: &AppState, game_id: GameId) {
+    let g = state.lock();
+    let _ = g.db.conn().execute(
+        "DELETE FROM settings WHERE key = ?1",
+        params![format!("{HYDRATE_ATTEMPT_KEY}{game_id}")],
+    );
+}
+
+/// Guarantee a game has trainer builds if any source can provide them:
+/// direct FLiNG detail fetch first, then a fuzzy catalog merge for local
+/// duplicates (e.g. a scan-bound "witcher3" row vs the synced Witcher 3
+/// catalog entry), hydrating the merged row. Returns the id that now owns
+/// the game (different after a merge). Failures are recorded as attempts
+/// (24 h TTL) so opening a trainer-less game stays instant.
+pub async fn ensure_hydrated(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    game_id: GameId,
+) -> Result<Option<GameId>, String> {
+    let (build_count, attempted_recent) = {
+        let g = state.lock();
+        let count = g.db.builds_for_game(game_id).map(|b| b.len()).unwrap_or(0);
+        (count, hydrate_attempt_recent(&g, game_id))
+    };
+    if build_count > 0 {
+        return Ok(Some(game_id));
+    }
+
+    if !attempted_recent {
+        match hydrate_game_inner(state, game_id).await {
+            Ok(_) => {}
+            Err(_) => mark_hydrate_attempt(state, game_id),
+        }
+        let count = {
+            let g = state.lock();
+            g.db.builds_for_game(game_id).map(|b| b.len()).unwrap_or(0)
+        };
+        if count > 0 {
+            crate::attach::emit_state_now(app, game_id);
+            return Ok(Some(game_id));
+        }
+        mark_hydrate_attempt(state, game_id);
+    }
+
+    // Fuzzy merge fallback: a build-less local duplicate of a catalog game
+    // takes the catalog row (and its source URL) instead of staying empty.
+    let merged_to = {
+        let g = state.lock();
+        merge_one_local_game(&g.db, game_id)
+    };
+    if let Some(catalog_id) = merged_to {
+        let count = {
+            let g = state.lock();
+            g.db.builds_for_game(catalog_id).map(|b| b.len()).unwrap_or(0)
+        };
+        if count == 0 && !hydrate_attempt_recent(&state.lock(), catalog_id) {
+            if hydrate_game_inner(state, catalog_id).await.is_err() {
+                mark_hydrate_attempt(state, catalog_id);
+            }
+        }
+        crate::attach::emit_state_now(app, catalog_id);
+        crate::attach::emit_state_now(app, game_id);
+        return Ok(Some(catalog_id));
+    }
+
+    crate::attach::emit_state_now(app, game_id);
+    Ok(Some(game_id))
+}
+
+/// Hydrate every bound game that has no builds yet (post-sync sweep). Runs
+/// sequentially — FLiNG is rate-limit sensitive — and relies on the attempt
+/// TTL to stay cheap on repeat runs.
+pub async fn ensure_hydrated_for_bound(app: &tauri::AppHandle, state: &AppState) {
+    let ids: Vec<GameId> = {
+        let g = state.lock();
+        g.db
+            .all_bindings()
+            .map(|bs| bs.iter().map(|b| b.game_id).collect())
+            .unwrap_or_default()
+    };
+    for id in ids {
+        let _ = ensure_hydrated(app, state, id).await;
+    }
 }
 
 // --- catalog views --------------------------------------------------------
@@ -603,6 +843,11 @@ pub fn derive_state(
     let Some(b) = binding else {
         return AttachState::Idle;
     };
+    if ranked.is_empty() {
+        // Nothing to compare against yet — "Mismatch" would blame the user's
+        // executable for a catalog that simply has no builds for this game.
+        return AttachState::Idle;
+    }
     let selected = b
         .selected_build_id
         .or_else(|| inner.selections.get(&game_id).copied());
@@ -1070,6 +1315,27 @@ fn finish_sync_with_counts(
         entry.clone()
     };
     emit_sync(app, &finished);
+    if finished.state == "done" {
+        {
+            let g = state.lock();
+            let _ = persist_setting(&g.db, &format!("last_sync:{src}"), &now_unix().to_string());
+        }
+        // Converge scan-bound local duplicates onto the synced catalog, then
+        // hydrate every bound game that still has no builds. Deferred to a
+        // task: FLiNG detail fetches are sequential network work and must
+        // not stall the sync entry emission. Idempotent via ensure_hydrated.
+        let app2 = app.clone();
+        tauri::async_runtime::spawn(async move {
+            use tauri::Manager;
+            let st = app2.state::<AppState>();
+            {
+                let g = st.lock();
+                let _ = merge_duplicate_games(&g.db);
+            }
+            ensure_hydrated_for_bound(&app2, &st).await;
+            let _ = merge_duplicate_games(&st.lock().db);
+        });
+    }
 }
 
 // --- hydration ------------------------------------------------------------
@@ -1698,5 +1964,100 @@ pub fn import_local(state: &AppState, path: &Path, game_id: Option<GameId>) -> R
             "unsupported file type `.{}` — import a .exe, .CT or native .toml trainer",
             if other.is_empty() { "?" } else { other }
         )),
+    }
+}
+
+#[cfg(test)]
+mod reliability_tests {
+    use super::*;
+
+    #[test]
+    fn normalize_splits_letter_digit_boundaries() {
+        assert_eq!(normalize_title("witcher3.exe"), "witcher 3 exe");
+        assert_eq!(normalize_title("The Witcher 3: Wild Hunt"), "the witcher 3 wild hunt");
+        assert_eq!(normalize_title("CONTROL"), "control");
+    }
+
+    #[test]
+    fn fuzzy_title_matching_covers_scan_and_exe_names() {
+        // Steam manifest name vs FLiNG catalog title.
+        assert!(title_match_score("Witcher 3 Wild Hunt", "The Witcher 3: Wild Hunt") >= 80);
+        // Executable stem from a scan bind.
+        assert!(title_match_score("witcher3", "The Witcher 3: Wild Hunt - Remastered Trainer") >= 80);
+        // Bare franchise name vs an extended edition title.
+        assert!(title_match_score("control", "Control Ultimate Edition") >= 80);
+        assert!(title_match_score("Control Ultimate Edition", "Control") >= 80);
+        // Sequels must not collapse into each other.
+        assert_eq!(title_match_score("witcher 2", "The Witcher 3: Wild Hunt"), 0);
+        assert_eq!(title_match_score("war", "Warhammer 40000"), 0);
+    }
+
+    #[test]
+    fn local_duplicate_merges_into_catalog_twin() {
+        let db = Database::open_in_memory().expect("memory db");
+        db.conn().execute_batch(SHELL_SCHEMA).expect("shell schema");
+        let catalog = IndexCard {
+            title: "The Witcher 3: Wild Hunt".into(),
+            slug: "the-witcher-3-wild-hunt-trainer".into(),
+            url: "https://flingtrainer.com/trainer/the-witcher-3-wild-hunt-trainer/".into(),
+            thumb_url: None,
+            option_count: Some(85),
+            game_version: Some("v5.0+".into()),
+            updated: None,
+        };
+        let catalog_id = db.upsert_game("fling", &catalog).expect("catalog insert");
+        // The pre-fix scan-bind path created this local twin.
+        let local_card = IndexCard {
+            title: "witcher3".into(),
+            slug: "witcher3".into(),
+            url: r"C:\Games\Witcher 3\bin\x64\witcher3.exe".into(),
+            thumb_url: None,
+            option_count: None,
+            game_version: None,
+            updated: None,
+        };
+        let local_id = db.upsert_game("local", &local_card).expect("local insert");
+        let binding = Binding {
+            game_id: local_id,
+            exe_path: r"C:\Games\Witcher 3\bin\x64\witcher3.exe".into(),
+            exe_version: Some("5.0.0.0".into()),
+            product_version: None,
+            pe_timestamp: None,
+            file_size: Some(123),
+            sha256: Some("abc".into()),
+            steam_buildid: Some("292030".into()),
+            selected_build_id: None,
+            auto_attach: true,
+        };
+        db.save_binding(&binding).expect("save binding");
+
+        let merged = merge_one_local_game(&db, local_id);
+        assert_eq!(merged, Some(catalog_id));
+        assert!(db.get_game(local_id).expect("read").is_none());
+        let moved = db.binding_for(catalog_id).expect("binding read").expect("binding moved");
+        assert_eq!(moved.exe_path, binding.exe_path);
+        assert_eq!(moved.steam_buildid.as_deref(), Some("292030"));
+    }
+
+    /// Live-network check (run explicitly): the Witcher 3 Remastered FLiNG
+    /// page must parse to at least one downloadable build.
+    #[tokio::test]
+    #[ignore = "network"]
+    async fn witcher_fling_page_yields_downloads() {
+        use unimod_core::providers::TrainerProvider;
+        let url = "https://flingtrainer.com/trainer/the-witcher-3-wild-hunt-remastered-trainer/";
+        let client = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .build()
+            .expect("client");
+        let body = fetch_text(&client, url).await.expect("fetch page");
+        let provider = providers::by_id("fling").expect("fling provider");
+        let detail = provider.parse_detail(&body, url).expect("parse detail");
+        assert!(!detail.downloads.is_empty(), "expected >=1 download, got none");
+        assert!(
+            detail.downloads.iter().any(|d| d.filename.to_ascii_lowercase().contains("witcher")),
+            "download filenames: {:?}",
+            detail.downloads.iter().map(|d| &d.filename).collect::<Vec<_>>()
+        );
     }
 }

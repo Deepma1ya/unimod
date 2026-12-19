@@ -25,6 +25,7 @@ import { cn } from "../components/ui";
 
 export function GameDetailPage({ gameId }: { gameId: number }) {
   const detail = useAppStore((s) => s.detail);
+  const detailFor = useAppStore((s) => s.detailFor);
   const refreshDetail = useAppStore((s) => s.refreshDetail);
   const refreshLibrary = useAppStore((s) => s.refreshLibrary);
   const setRoute = useAppStore((s) => s.setRoute);
@@ -41,7 +42,16 @@ export function GameDetailPage({ gameId }: { gameId: number }) {
     void refreshDetail(gameId);
   }, [gameId, refreshDetail]);
 
-  const d = detail && detail.game.id === gameId ? detail : null;
+  const d =
+    detail && (detail.game.id === gameId || detailFor === gameId) ? detail : null;
+
+  // A local duplicate may have merged into its catalog twin during
+  // hydration — follow the merge so later actions target the owning row.
+  useEffect(() => {
+    if (d && d.game.id !== gameId) {
+      setRoute({ name: "game", id: d.game.id });
+    }
+  }, [d, gameId, setRoute]);
   const attachment = d?.attachment ?? null;
   const selected = useMemo(() => {
     if (!d) return null;
@@ -275,9 +285,9 @@ export function GameDetailPage({ gameId }: { gameId: number }) {
           <div className="mt-5">
             <SectionTitle
               right={
-                d.meta.source_url?.toLowerCase().includes("flingtrainer.com") && !d.meta.hydrated ? (
+                d.builds.length === 0 ? (
                   <Button variant="ghost" onClick={() => void hydrate()} disabled={hydrating}>
-                    {hydrating ? <Spinner /> : null} Fetch full option list
+                    {hydrating ? <Spinner /> : null} Fetch trainers
                   </Button>
                 ) : undefined
               }

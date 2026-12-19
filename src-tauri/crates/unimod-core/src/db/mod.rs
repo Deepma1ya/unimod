@@ -219,6 +219,33 @@ impl Database {
         for r in rows {
             out.push(r?);
         }
+        if out.is_empty() {
+            // FTS5 tokenisation can miss punctuation-heavy or partial user
+            // queries ("witcher3", "control-ultimate"); fall back to a plain
+            // case-insensitive substring scan over the same columns.
+            let term = format!("%{}%", query.trim());
+            let mut fsql = String::from(
+                "SELECT id, title, slug, cover_url, hero_url, aliases, source_id FROM games
+                 WHERE title COLLATE NOCASE LIKE ? OR slug COLLATE NOCASE LIKE ?
+                    OR IFNULL(aliases, '') COLLATE NOCASE LIKE ?",
+            );
+            let mut fargs: Vec<Value> =
+                vec![Value::Text(term.clone()), Value::Text(term.clone()), Value::Text(term)];
+            if !sources.is_empty() {
+                let marks = vec!["?"; sources.len()].join(",");
+                fsql.push_str(&format!(" AND source_id IN ({marks})"));
+                for s in sources {
+                    fargs.push(Value::Text(s.clone()));
+                }
+            }
+            fsql.push_str(" ORDER BY title COLLATE NOCASE LIMIT ?");
+            fargs.push(Value::Integer(limit as i64));
+            let mut stmt = self.conn.prepare(&fsql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(fargs), map_game)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
         Ok(out)
     }
 

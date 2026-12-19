@@ -360,6 +360,45 @@ pub fn run() {
                 }
             }
             attach::spawn_watcher(app.handle().clone());
+
+            // Startup auto-sync: an empty catalog (or one untouched for over
+            // a day) syncs in the background so Discover, the palette and
+            // version matching have data without a manual click.
+            {
+                let handle = app.handle().clone();
+                let stale_sources: Vec<&'static str> = {
+                    let st = handle.state::<AppState>();
+                    let g = st.lock();
+                    let games = g.db.count_rows("games").unwrap_or(0);
+                    let now = repo::now_unix();
+                    let mut due = Vec::new();
+                    for src in ["fling", "gcm"] {
+                        let last = g
+                            .setting(&format!("last_sync:{src}"))
+                            .and_then(|v| v.parse::<i64>().ok());
+                        let stale = match last {
+                            Some(ts) => now - ts > 24 * 60 * 60,
+                            None => true,
+                        };
+                        if games == 0 || stale {
+                            due.push(src);
+                        }
+                    }
+                    due
+                };
+                for src in stale_sources {
+                    repo::start_sync(handle.clone(), Some(src.to_string()));
+                }
+                // Bound games whose catalog twin arrived in an earlier
+                // session (or that were bound before auto-hydration) get
+                // their builds in the background.
+                let app_h = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    use tauri::Manager;
+                    let st = app_h.state::<AppState>();
+                    repo::ensure_hydrated_for_bound(&app_h, &st).await;
+                });
+            }
             Ok(())
         })
         .on_window_event(|window, event| {

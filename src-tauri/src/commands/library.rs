@@ -79,6 +79,13 @@ pub async fn search_catalog(
 #[tauri::command]
 pub async fn get_game_detail(app: AppHandle, game_id: i64) -> Result<GameDetailView, String> {
     let state = app.state::<AppState>();
+    // Reliability core: opening a game with no builds fetches its FLiNG
+    // detail page (and merges local duplicates into catalog twins) before
+    // the view is composed, so "no trainer builds indexed" resolves itself
+    // on first open instead of demanding a manual sync/hydrate sequence.
+    let game_id = repo::ensure_hydrated(&app, &state, game_id)
+        .await?
+        .unwrap_or(game_id);
     let processes = process::list_processes();
     let (game, binding, ranked, meta, presets, last_played, blocked_reason, attachment, state_val) = {
         let inner = state.lock();
@@ -132,9 +139,29 @@ pub async fn get_game_detail(app: AppHandle, game_id: i64) -> Result<GameDetailV
 #[tauri::command]
 pub async fn hydrate_game(app: AppHandle, game_id: i64) -> Result<repo::HydrateOutcome, String> {
     let state = app.state::<AppState>();
-    let outcome = repo::hydrate_game_inner(&state, game_id).await?;
-    engine::emit_state_now(&app, game_id);
-    Ok(outcome)
+    // Manual retry: clear the 24 h attempt marker so the fetch runs again.
+    repo::clear_hydrate_attempt(&state, game_id);
+    let before = {
+        let inner = state.lock();
+        inner.db.builds_for_game(game_id).map(|b| b.len()).unwrap_or(0)
+    };
+    let resolved = repo::ensure_hydrated(&app, &state, game_id)
+        .await?
+        .unwrap_or(game_id);
+    let after = {
+        let inner = state.lock();
+        inner.db.builds_for_game(resolved).map(|b| b.len()).unwrap_or(0)
+    };
+    engine::emit_state_now(&app, resolved);
+    Ok(repo::HydrateOutcome {
+        hydrated: true,
+        builds_added: after.saturating_sub(before) as u32,
+        message: if after == 0 {
+            Some("No trainer builds found for this game on FLiNG or GCM yet.".into())
+        } else {
+            None
+        },
+    })
 }
 
 #[tauri::command]
@@ -204,8 +231,26 @@ pub async fn bind_exe(
         inner.selections.remove(&gid);
         b
     };
-    engine::emit_state_now(&app, b.game_id);
-    Ok(b)
+    // Bind-time hydration: fetch builds (or merge into the catalog twin)
+    // now, so the game opens with trainers ready instead of an empty picker.
+    let final_id = repo::ensure_hydrated(&app, &state, b.game_id)
+        .await?
+        .unwrap_or(b.game_id);
+    let saved = {
+        let inner = state.lock();
+        inner
+            .db
+            .binding_for(final_id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| {
+                let mut nb = b.clone();
+                nb.game_id = final_id;
+                nb
+            })
+    };
+    engine::emit_state_now(&app, final_id);
+    Ok(saved)
 }
 
 #[tauri::command]
