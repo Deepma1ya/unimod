@@ -284,7 +284,11 @@ pub fn run() {
                 .config()
                 .plugins
                 .0
-                .contains_key("updater");
+                .get("updater")
+                .and_then(|v| v.get("endpoints"))
+                .and_then(|v| v.as_array())
+                .map(|a| !a.is_empty())
+                .unwrap_or(false);
             app.manage(AppState {
                 inner: Mutex::new(inner),
                 http,
