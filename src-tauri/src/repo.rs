@@ -566,6 +566,67 @@ pub async fn ensure_hydrated(
     Ok(Some(game_id))
 }
 
+/// Search FLiNG for a game title and index the best-matching trainer card as
+/// a FLiNG game, then hydrate its detail page into downloadable builds.
+/// Returns the FLiNG game id when a usable trainer was found.
+/// This is the "every game gets a trainer" path: GCM-only index rows are
+/// catalog metadata, not binaries — FLiNG is the actual downloadable source.
+pub async fn find_fling_trainer_for(
+    app: &tauri::AppHandle,
+    state: &AppState,
+    title: &str,
+) -> Option<GameId> {
+    if title.trim().is_empty() {
+        return None;
+    }
+    let Some(provider) = providers::by_id("fling") else {
+        return None;
+    };
+    let url = providers::fling::search_url(title);
+    let body = fetch_text(&state.http, &url).await.ok()?;
+    let cards = provider.parse_index(&body).ok()?;
+    if cards.is_empty() {
+        return None;
+    }
+    // Rank by token overlap with the wanted title so "Control" doesn't pick
+    // "Control Ultimate Edition" over "Control" when both are listed.
+    let mut best: Option<(u32, usize)> = None;
+    for (i, card) in cards.iter().enumerate() {
+        let score = title_match_score(title, &card.title);
+        if score >= 80 && best.map(|(s, _)| score > s).unwrap_or(true) {
+            best = Some((score, i));
+        }
+    }
+    let idx = best.map(|(_, i)| i).unwrap_or(0);
+    let card = &cards[idx];
+    let game_id = {
+        let g = state.lock();
+        match find_catalog_game_for_slug(&g.db, &card.slug) {
+            Some(id) => id,
+            None => g.db.upsert_game("fling", card).ok()?,
+        }
+    };
+    let _ = hydrate_game_inner(state, game_id).await;
+    let count = {
+        let g = state.lock();
+        g.db.builds_for_game(game_id).map(|b| b.len()).unwrap_or(0)
+    };
+    if count == 0 {
+        return None;
+    }
+    let _ = app;
+    Some(game_id)
+}
+
+/// True when a game has at least one build that can actually be downloaded
+/// (i.e. not a GCM-only metadata row whose binary lives behind a private API).
+pub fn has_usable_build(state: &AppState, game_id: GameId) -> bool {
+    let g = state.lock();
+    g.db.builds_for_game(game_id)
+        .map(|bs| bs.iter().any(|b| b.source_id != "gcm" || b.sha256.is_some()))
+        .unwrap_or(false)
+}
+
 /// Hydrate every bound game that has no builds yet (post-sync sweep). Runs
 /// sequentially — FLiNG is rate-limit sensitive — and relies on the attempt
 /// TTL to stay cheap on repeat runs.
@@ -1559,6 +1620,46 @@ fn record_sha(state: &AppState, build_id: BuildId, path: &Path) {
 
 /// Make sure the build's trainer file exists locally and return the path to
 /// the executable (or the `.toml` / `.CT` file for native modes).
+/// Issue the actual download request. FLiNG only serves binaries to a session
+/// that first visited the trainer's detail page (cookies + Referer); a bare GET
+/// returns 403. Prime that session here using the catalog meta's source URL.
+async fn download_build_bytes(
+    state: &AppState,
+    build: &TrainerBuild,
+    url: &str,
+) -> Result<reqwest::Response, String> {
+    let mut req = state
+        .http
+        .get(url)
+        .header(reqwest::header::USER_AGENT, USER_AGENT)
+        .timeout(Duration::from_secs(300));
+
+    if build.source_id == "fling" || url.contains("flingtrainer.com") {
+        let referer = {
+            let g = state.lock();
+            let meta = meta_for(&g.db, build.game_id);
+            let slug = g
+                .db
+                .get_game(build.game_id)
+                .ok()
+                .flatten()
+                .map(|game| game.slug)
+                .unwrap_or_default();
+            meta.source_url
+                .filter(|u| u.contains("flingtrainer.com"))
+                .unwrap_or_else(|| format!("https://flingtrainer.com/trainer/{slug}/"))
+        };
+        // One GET to the detail page sets the three session cookies FLiNG's
+        // download-attachments plugin requires. The shared client keeps them
+        // in its cookie store (cookie_store = true), so subsequent builds in
+        // the same session reuse the session.
+        let _ = fetch_text(&state.http, &referer).await;
+        req = req.header(reqwest::header::REFERER, referer);
+    }
+
+    req.send().await.map_err(|e| format!("download failed: {e}"))
+}
+
 pub async fn ensure_build_local(state: &AppState, build: &TrainerBuild) -> Result<PathBuf, String> {
     if let Some(url) = build.download_url.as_deref() {
         if !url.starts_with("http://") && !url.starts_with("https://") {
@@ -1612,22 +1713,11 @@ pub async fn ensure_build_local(state: &AppState, build: &TrainerBuild) -> Resul
     }
     std::fs::create_dir_all(&state.cache_dir).map_err(|e| format!("cache dir: {e}"))?;
 
-    let resp = state
-        .http
-        .get(&url)
-        .header(reqwest::header::USER_AGENT, USER_AGENT)
-        .timeout(Duration::from_secs(300))
-        .send()
-        .await
-        .map_err(|e| format!("download failed: {e}"))?;
+    let resp = download_build_bytes(state, build, &url).await?;
     let status = resp.status();
     if !status.is_success() {
-        // GCM's index lists paths through its private signed-URL API — the
-        // raw GitHub repo holds trainer *source*, not binaries, so those URLs
-        // are permanently 404. Surface an actionable message instead of a
-        // bare "HTTP 404" that looks like an app failure.
         let hint = if build.source_id == "gcm" {
-            " GCM trainers are served through the Game Cheats Manager app; use 'Open source page' to fetch this trainer, then Import it locally."
+            " This GCM index entry has no public binary; UNIMOD could not find a matching FLiNG trainer for it either."
         } else {
             ""
         };
@@ -2046,6 +2136,61 @@ mod reliability_tests {
         let moved = db.binding_for(catalog_id).expect("binding read").expect("binding moved");
         assert_eq!(moved.exe_path, binding.exe_path);
         assert_eq!(moved.steam_buildid.as_deref(), Some("292030"));
+    }
+
+    /// A FLiNG site search must parse into index cards usable by
+    /// `find_fling_trainer_for`. Run explicitly (network).
+    #[tokio::test]
+    #[ignore = "network"]
+    async fn fling_search_parses_cards() {
+        use unimod_core::providers::TrainerProvider;
+        let client = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .build()
+            .expect("client");
+        let url = providers::fling::search_url("witcher 3");
+        let body = fetch_text(&client, &url).await.expect("search page");
+        let provider = providers::by_id("fling").expect("fling provider");
+        let cards = provider.parse_index(&body).expect("search cards");
+        assert!(!cards.is_empty(), "no FLiNG cards parsed from search");
+        assert!(
+            cards.iter().any(|c| title_match_score("witcher 3", &c.title) >= 80),
+            "Witcher card missing: {:?}",
+            cards.iter().map(|c| &c.title).collect::<Vec<_>>()
+        );
+    }
+
+    /// End-to-end check: a real FLiNG build's download URL returns a Windows
+    /// executable when the session is primed with the detail page + Referer.
+    /// Run explicitly (network + provider CDN).
+    #[tokio::test]
+    #[ignore = "network"]
+    async fn fling_session_download_returns_pe() {
+        use reqwest::header::{REFERER, USER_AGENT};
+        let client = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .cookie_store(true)
+            .build()
+            .expect("client");
+        let page = "https://flingtrainer.com/trainer/the-witcher-3-wild-hunt-remastered-trainer/";
+        let body = fetch_text(&client, page).await.expect("detail page");
+        let url = body
+            .split("href=\"")
+            .filter_map(|s| s.split('"').next())
+            .find(|u| u.contains("flingtrainer.com/downloads/"))
+            .expect("download link")
+            .to_string();
+        let _ = fetch_text(&client, page).await; // prime cookies
+        let resp = client
+            .get(&url)
+            .header(REFERER, page)
+            .header(USER_AGENT, USER_AGENT)
+            .send()
+            .await
+            .expect("download request");
+        assert!(resp.status().is_success(), "status {}", resp.status());
+        let bytes = resp.bytes().await.expect("bytes");
+        assert!(bytes.starts_with(b"MZ"), "not a PE file");
     }
 
     /// Live-network check (run explicitly): the Witcher 3 Remastered FLiNG

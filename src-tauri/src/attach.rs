@@ -368,7 +368,7 @@ pub async fn attach_game_inner(app: &AppHandle, game_id: GameId) -> Result<Inter
             .selected_build_id
             .or_else(|| g.selections.get(&game_id).copied())
     };
-    let build = match selected_id {
+    let mut build = match selected_id {
         Some(id) => builds
             .iter()
             .find(|b| b.id == id)
@@ -378,10 +378,40 @@ pub async fn attach_game_inner(app: &AppHandle, game_id: GameId) -> Result<Inter
             .first()
             .map(|r| r.build.clone())
             .ok_or_else(|| {
-                "No trainer builds are indexed for this game yet — sync sources, hydrate the detail page, or import a local trainer."
+                "No trainer builds are indexed for this game yet — UNIMOD is looking up FLiNG automatically.".to_string()
                     .to_string()
             })?,
     };
+
+    // GCM index rows are metadata only — their binaries live behind a private
+    // API. Transparently resolve a downloadable FLiNG build for this title so
+    // one-click attaching works without any manual import.
+    let title = {
+        let g = state.lock();
+        g.db
+            .get_game(game_id)
+            .ok()
+            .flatten()
+            .map(|game| game.title)
+            .unwrap_or_default()
+    };
+    if build.source_id == "gcm" {
+        if let Some(fling_game) = repo::find_fling_trainer_for(app, &state, &title).await {
+            let replacement = {
+                let g = state.lock();
+                let bs = g.db.builds_for_game(fling_game).unwrap_or_default();
+                repo::rank_for(&bs, Some(&binding)).first().map(|r| r.build.clone())
+            };
+            if let Some(b) = replacement {
+                build = b;
+            }
+        }
+        if build.source_id == "gcm" {
+            return Err(
+                "No publicly downloadable trainer is available for this game — FLiNG has no matching page and GCM's binaries need its own app.".into(),
+            );
+        }
+    }
 
     let processes = process::list_processes();
     let pid = repo::find_running_pid(&processes, &binding.exe_path).ok_or_else(|| {

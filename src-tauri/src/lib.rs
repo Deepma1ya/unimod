@@ -276,6 +276,7 @@ pub fn run() {
             };
             let http = reqwest::Client::builder()
                 .user_agent(USER_AGENT)
+                .cookie_store(true)
                 .timeout(Duration::from_secs(30))
                 .build()
                 .map_err(|e| e.to_string())?;

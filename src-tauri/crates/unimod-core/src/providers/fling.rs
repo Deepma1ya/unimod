@@ -21,6 +21,15 @@ use scraper::{ElementRef, Html, Selector};
 pub const SOURCE_ID: &str = "fling";
 pub const BASE: &str = "https://flingtrainer.com";
 
+/// Site search URL (`/?s=<query>`). Verified live 2026-12-20: returns matching
+/// trainer cards for e.g. `witcher 3` and `control`.
+pub fn search_url(query: &str) -> String {
+    format!(
+        "{BASE}/?s={}",
+        query.split_whitespace().collect::<Vec<_>>().join("+")
+    )
+}
+
 pub struct FlingProvider;
 
 fn sel(query: &str) -> Result<Selector> {
