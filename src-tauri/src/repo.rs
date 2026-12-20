@@ -1209,8 +1209,24 @@ async fn sync_fling(app: tauri::AppHandle) {
                 }
             },
             Err(e) => {
-                error = Some(e);
-                break;
+                // A single dead page must not abort the whole sync. Record a
+                // warning in the progress message and continue to the next
+                // page; only the "no cards at all" case ends the crawl.
+                let msg = format!("page {page} skipped: {e}");
+                {
+                    let mut g = state.lock();
+                    let entry = g
+                        .sync
+                        .entry("fling".into())
+                        .or_insert_with(|| SyncProgress::idle("fling", 0));
+                    entry.message = msg.clone();
+                }
+                let _ = msg;
+                page += 1;
+                if page <= FLING_MAX_PAGES {
+                    tokio::time::sleep(Duration::from_millis(FLING_INDEX_PACE_MS)).await;
+                }
+                continue;
             }
         }
         page += 1;
@@ -2136,6 +2152,24 @@ mod reliability_tests {
         let moved = db.binding_for(catalog_id).expect("binding read").expect("binding moved");
         assert_eq!(moved.exe_path, binding.exe_path);
         assert_eq!(moved.steam_buildid.as_deref(), Some("292030"));
+    }
+
+    /// FLiNG's real pager URL must be live and parse into cards — the previous
+    /// /trainer/page/N/ pattern 404'd and aborted sync at page 2.
+    #[tokio::test]
+    #[ignore = "network"]
+    async fn fling_pager_url_is_live() {
+        use unimod_core::providers::TrainerProvider;
+        let client = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .build()
+            .expect("client");
+        let provider = providers::by_id("fling").expect("fling provider");
+        let url = provider.index_url(2);
+        assert!(url.contains("/category/trainer/page/2/"), "wrong pager: {url}");
+        let body = fetch_text(&client, &url).await.expect("page 2 fetch");
+        let cards = provider.parse_index(&body).expect("page 2 cards");
+        assert!(!cards.is_empty(), "page 2 parsed empty");
     }
 
     /// A FLiNG site search must parse into index cards usable by

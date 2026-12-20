@@ -61,7 +61,7 @@ mod tests {
     fn fling_pagination_is_one_based() {
         let p = fling::FlingProvider;
         assert_eq!(p.index_url(1), "https://flingtrainer.com/trainer/");
-        assert_eq!(p.index_url(4), "https://flingtrainer.com/trainer/page/4/");
+        assert_eq!(p.index_url(4), "https://flingtrainer.com/category/trainer/page/4/");
         assert_eq!(
             fling::search_url("witcher 3"),
             "https://flingtrainer.com/?s=witcher+3"

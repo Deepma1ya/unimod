@@ -368,7 +368,10 @@ impl TrainerProvider for FlingProvider {
         if page <= 1 {
             format!("{BASE}/trainer/")
         } else {
-            format!("{BASE}/trainer/page/{page}/")
+            // FLiNG's real pager is /category/trainer/page/N/ — the
+            // /trainer/page/N/ link printed in the HTML is a dead redirect
+            // that returns 404, which aborted syncs at page 2.
+            format!("{BASE}/category/trainer/page/{page}/")
         }
     }
 
