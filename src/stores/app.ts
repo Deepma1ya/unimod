@@ -173,6 +173,15 @@ export const useAppStore = create<AppStore>((set, get) => ({
         set({ overlay: p });
       }),
     );
+    unlisteners.push(
+      await events.onAttachError(({ reason }) => {
+        // Download/attach failures are advisory — surface the honest reason
+        // once, without flipping the game into the red "Blocked" state.
+        if (!reason.includes("anti-cheat") && !reason.includes("blocked while")) {
+          get().showToast(reason);
+        }
+      }),
+    );
     return () => unlisteners.forEach((u) => u());
   },
 }));

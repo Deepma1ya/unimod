@@ -1622,7 +1622,16 @@ pub async fn ensure_build_local(state: &AppState, build: &TrainerBuild) -> Resul
         .map_err(|e| format!("download failed: {e}"))?;
     let status = resp.status();
     if !status.is_success() {
-        return Err(format!("download failed: HTTP {status}"));
+        // GCM's index lists paths through its private signed-URL API — the
+        // raw GitHub repo holds trainer *source*, not binaries, so those URLs
+        // are permanently 404. Surface an actionable message instead of a
+        // bare "HTTP 404" that looks like an app failure.
+        let hint = if build.source_id == "gcm" {
+            " GCM trainers are served through the Game Cheats Manager app; use 'Open source page' to fetch this trainer, then Import it locally."
+        } else {
+            ""
+        };
+        return Err(format!("download failed: HTTP {status}.{hint}"));
     }
     let bytes = resp
         .bytes()

@@ -1074,10 +1074,30 @@ fn poll_tick(app: &AppHandle) -> bool {
         let app2 = app.clone();
         let gid = b.game_id;
         if let Err(e) = tauri::async_runtime::block_on(attach_game_inner(&app2, gid)) {
-            // Surface the reason in the chip without re-attempting every tick.
-            let already_blocked = { state.lock().blocked.get(&gid).cloned() };
-            if already_blocked.as_deref() != Some(e.as_str()) {
-                set_blocked(app, gid, Some(e));
+            // A failed download is NOT an anti-cheat block — never write it
+            // into `blocked` (that slot is reserved for guardrail refusals and
+            // drives the red "Attach blocked" banner). Non-guardrail failures
+            // get a short cooldown so the watcher does not retry a dead URL
+            // every tick, and the state chip falls back to its live state.
+            let is_guardrail = e.contains("anti-cheat") || e.contains("blocked while");
+            if is_guardrail {
+                let already = { state.lock().blocked.get(&gid).cloned() };
+                if already.as_deref() != Some(e.as_str()) {
+                    set_blocked(app, gid, Some(e));
+                }
+            } else {
+                let key = format!("attach_fail:{gid}");
+                {
+                    let mut g = state.lock();
+                    g.blocked.remove(&gid);
+                    let _ = repo::persist_setting(&g.db, &key, &repo::now_unix().to_string());
+                    g.settings.insert(key, repo::now_unix().to_string());
+                }
+                emit_state_now(app, gid);
+                let _ = app.emit(
+                    "attach-error",
+                    serde_json::json!({ "game_id": gid, "reason": e }),
+                );
             }
         }
     }

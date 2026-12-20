@@ -58,7 +58,7 @@ export function LibraryCard({
     >
       <div className="relative h-[104px] shrink-0 overflow-hidden">
         <Cover title={entry.game.title} coverUrl={entry.game.cover_url ?? entry.game.hero_url} />
-        <div className="absolute inset-x-0 bottom-0 h-10 bg-gradient-to-t from-black/50 to-transparent" />
+        <div className="absolute inset-0 bg-gradient-to-t from-black/55 via-transparent to-black/15" />
         <div className="absolute left-2 top-2">
           <StatusChip state={entry.state} label={entry.state_label} />
         </div>
@@ -103,12 +103,23 @@ export function CatalogCardRow({
       animate={{ opacity: 1 }}
       transition={{ duration: 0.12 }}
       onClick={() => onOpen(card.game.id)}
-      className="flex w-full items-center gap-3 rounded-[10px] border border-line bg-raised px-3 py-2.5 text-left transition-colors hover:border-line2 hover:bg-surface"
+      className="group relative flex w-full items-center gap-3 overflow-hidden rounded-[10px] border border-line bg-raised px-3 py-2.5 text-left transition-colors hover:border-line2 hover:bg-surface"
     >
-      <div className="h-12 w-20 shrink-0 overflow-hidden rounded-md">
+      {/* Faded poster backdrop for this row — art fades in from the left. */}
+      {card.game.cover_url ? (
+        <img
+          src={card.game.cover_url}
+          alt=""
+          draggable={false}
+          aria-hidden
+          className="pointer-events-none absolute inset-y-0 left-0 w-2/3 object-cover opacity-[0.14]"
+          style={{ maskImage: "linear-gradient(to right, black, transparent)" }}
+        />
+      ) : null}
+      <div className="relative h-12 w-20 shrink-0 overflow-hidden rounded-md">
         <Cover title={card.game.title} coverUrl={card.game.cover_url} />
       </div>
-      <div className="min-w-0 flex-1">
+      <div className="relative z-10 min-w-0 flex-1">
         <p className="truncate text-[14px] font-medium text-fg">{card.game.title}</p>
         <p className="truncate text-[12px] text-dim">
           {card.game_version ? `Game v${card.game_version} · ` : ""}
@@ -117,7 +128,7 @@ export function CatalogCardRow({
           {card.updated ? ` · ${card.updated}` : ""}
         </p>
       </div>
-      <div className="flex shrink-0 items-center gap-1.5">
+      <div className="relative z-10 flex shrink-0 items-center gap-1.5">
         {card.sources.map((s) => (
           <SourceBadge key={s} source={s} />
         ))}

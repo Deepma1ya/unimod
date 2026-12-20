@@ -106,6 +106,8 @@ export const events = {
     listen<InteractionView>("option-state", (ev) => cb(ev.payload)),
   onOverlayPayload: (cb: (e: OverlayPayload) => void) =>
     listen<OverlayPayload>("overlay-payload", (ev) => cb(ev.payload)),
+  onAttachError: (cb: (e: { game_id: number; reason: string }) => void) =>
+    listen<{ game_id: number; reason: string }>("attach-error", (ev) => cb(ev.payload)),
 };
 
 export type { UnlistenFn };
